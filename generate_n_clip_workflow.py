@@ -1,0 +1,625 @@
+#!/usr/bin/env python3
+"""
+Generate an N-clip chained Wan 2.2 I2V workflow for ComfyUI.
+
+Takes a V2 single-segment workflow template and produces a multi-segment
+chained workflow where:
+  - All N segments share the same model/LoRA/CLIP/VAE/CLIPVision chains
+  - Segment 1 uses the LoadImage node as start_image
+  - Segments 2..N use the previous segment's last frame as start_image
+  - Each segment has its own positive prompt
+  - Each segment saves to <title>/clip_NN.webm + .webp
+  - Timer wraps from first LoRA load through segment N's VAEDecode
+  - Negative prompt + width/height/length are shared across all segments
+
+Usage:
+    python generate_n_clip_workflow.py \
+        --template "C:\\path\\to\\V2_template.json" \
+        --output   "C:\\path\\to\\V3_output.json" \
+        --title    "MyFilm" \
+        --segments 12 \
+        [--prompts prompts.txt]
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+from copy import deepcopy
+
+
+# ─── V2 template node IDs (must match the V2 workflow) ───────────────────────
+# Loaders / shared infrastructure (kept as-is)
+ID_NEG_TEXT          = 7
+ID_VAE_DECODE_TPL    = 8
+ID_POS_TEXT_TPL      = 6
+ID_UNET_HIGH         = 37
+ID_CLIP_LOADER       = 38
+ID_VAE_LOADER        = 39
+ID_SAVE_WEBP_TPL     = 28
+ID_SAVE_WEBM_TPL     = 47
+ID_WAN_I2V_TPL       = 50
+ID_LOAD_IMAGE        = 52
+ID_MODSAMP_HIGH      = 54
+ID_MODSAMP_LOW       = 55
+ID_UNET_LOW          = 56
+ID_KSAMP_HIGH_TPL    = 57
+ID_KSAMP_LOW_TPL     = 58
+ID_NOTE1             = 59
+ID_NOTE2             = 60
+ID_LORA_INSTAGIRL_HIGH = 63
+ID_LORA_INSTAGIRL_LOW  = 64
+ID_LORA_QWEN_1       = 65   # unconnected; preserved as-is
+ID_LORA_QWEN_2       = 66
+ID_LORA_QWEN_3       = 67
+ID_LORA_QWEN_4       = 68
+ID_LORA_LIGHTX2V_LOW  = 69
+ID_LORA_LIGHTX2V_HIGH = 70
+ID_CLIPVISION_LOADER = 71
+ID_CLIPVISION_ENC_TPL = 72
+# Timer node IDs (V2-style — present in some templates but NOT carried into
+# generated workflows because KJNodes' TimerNodeKJ has a stale-cache bug that
+# nulls timer.start_time on second run. Timing comes from ComfyUI's console
+# output instead.)
+ID_TIMER_START       = 73
+ID_TIMER_STOP        = 74
+ID_SHOW_TIME         = 75
+
+# Nodes preserved from template untouched. Timer nodes are deliberately
+# excluded — they don't get copied even if the template has them.
+SHARED_NODE_IDS = {
+    ID_NEG_TEXT, ID_UNET_HIGH, ID_CLIP_LOADER, ID_VAE_LOADER,
+    ID_LOAD_IMAGE, ID_MODSAMP_HIGH, ID_MODSAMP_LOW, ID_UNET_LOW,
+    ID_NOTE1, ID_NOTE2, ID_LORA_INSTAGIRL_HIGH, ID_LORA_INSTAGIRL_LOW,
+    ID_LORA_QWEN_1, ID_LORA_QWEN_2, ID_LORA_QWEN_3, ID_LORA_QWEN_4,
+    ID_LORA_LIGHTX2V_LOW, ID_LORA_LIGHTX2V_HIGH,
+    ID_CLIPVISION_LOADER,
+}
+
+# Per-segment node template IDs (cloned per segment, with new IDs)
+SEGMENT_TEMPLATE_IDS = [
+    ID_POS_TEXT_TPL,
+    ID_CLIPVISION_ENC_TPL,
+    ID_WAN_I2V_TPL,
+    ID_KSAMP_HIGH_TPL,
+    ID_KSAMP_LOW_TPL,
+    ID_VAE_DECODE_TPL,
+    ID_SAVE_WEBM_TPL,
+    ID_SAVE_WEBP_TPL,
+]
+
+
+def build(template, title, n_segments, prompts):
+    """Build an N-segment chained workflow from a V2 single-segment template."""
+
+    tpl_nodes_by_id = {n['id']: n for n in template['nodes']}
+    tpl_links_by_id = {l[0]: l for l in template['links']}
+
+    # Validate template has every expected node
+    expected_ids = SHARED_NODE_IDS | set(SEGMENT_TEMPLATE_IDS)
+    missing = expected_ids - set(tpl_nodes_by_id.keys())
+    if missing:
+        raise RuntimeError(f"Template missing expected nodes: {sorted(missing)}")
+
+    # Workflow skeleton
+    wf = {
+        "id": template["id"],
+        "revision": template.get("revision", 0) + 1,
+        "last_node_id": 0,
+        "last_link_id": 0,
+        "nodes": [],
+        "links": [],
+        "groups": [],
+        "config": {},
+        "extra": template.get("extra", {}),
+        "version": template.get("version", 0.4),
+    }
+
+    # ID allocators (start at 1000 to avoid colliding with preserved IDs)
+    next_node_id = [1000]
+    next_link_id = [1000]
+
+    def new_node_id():
+        nid = next_node_id[0]
+        next_node_id[0] += 1
+        return nid
+
+    def new_link_id():
+        lid = next_link_id[0]
+        next_link_id[0] += 1
+        return lid
+
+    # ─── Add shared nodes (preserved as-is) ────────────────────────────────
+    for nid in sorted(SHARED_NODE_IDS):
+        wf['nodes'].append(deepcopy(tpl_nodes_by_id[nid]))
+
+    # Clear all outgoing-link references from shared nodes; we'll rewire below
+    for n in wf['nodes']:
+        for out in n.get('outputs', []) or []:
+            out['links'] = []
+        # Clear link assignments on widget-style inputs that we'll rewire
+        for inp in n.get('inputs', []) or []:
+            # Preserve widget=null links; clear connection-type links we'll redo
+            if inp.get('link') is not None:
+                inp['link'] = None
+
+    # Update note text to indicate this is V3
+    note1 = next(n for n in wf['nodes'] if n['id'] == ID_NOTE1)
+    note1['widgets_values'] = [
+        f"V3 multi-clip ({n_segments} segments) — generated by\n"
+        f"generate_n_clip_workflow.py.\n\n"
+        f"Title: {title}\n"
+        f"Output: <ComfyUI>/output/{title}/clip_01..{n_segments:02d}.webm\n\n"
+        f"Edit each segment's CLIP Text Encode (Positive) to set\n"
+        f"per-segment motion prompts."
+    ]
+
+    # ─── Templates for per-segment nodes ──────────────────────────────────
+    seg_tpl = {tid: deepcopy(tpl_nodes_by_id[tid]) for tid in SEGMENT_TEMPLATE_IDS}
+
+    # Position layout: stack segments vertically below the shared infrastructure
+    POS_X_POS_TEXT     = 1500
+    POS_X_CLIPVISION   = 950
+    POS_X_WAN_I2V      = 1900
+    POS_X_KSAMP_HIGH   = 2400
+    POS_X_KSAMP_LOW    = 2800
+    POS_X_VAE_DECODE   = 3200
+    POS_X_SAVE_WEBM    = 3450
+    POS_X_SAVE_WEBP    = 3450
+    Y_BASE             = 1200
+    Y_STRIDE           = 1400   # vertical spacing per segment (in pixels)
+
+    # ─── Per-segment node generation ──────────────────────────────────────
+    # For each segment, we create:
+    #   pos_text_N  : CLIPTextEncode positive (per-seg prompt)
+    #   clipvis_N   : CLIPVisionEncode (per-seg start image)
+    #   wan_i2v_N   : WanImageToVideo
+    #   ks_high_N   : KSamplerAdvanced HIGH branch
+    #   ks_low_N    : KSamplerAdvanced LOW branch
+    #   vae_dec_N   : VAEDecode
+    #   save_webm_N : SaveWEBM
+    #   save_webp_N : SaveAnimatedWEBP
+    #   getlast_N   : ImageFromBatch (for N < n_segments; extracts last frame)
+
+    segment_nodes = []  # list of dicts: {role: node_id}
+
+    for seg_idx in range(n_segments):
+        seg_num = seg_idx + 1   # 1-indexed for filename + display
+        y_off = Y_BASE + seg_idx * Y_STRIDE
+        seg = {}
+
+        # Positive CLIP Text Encode
+        pos_node = deepcopy(seg_tpl[ID_POS_TEXT_TPL])
+        pos_node['id'] = new_node_id()
+        pos_node['pos'] = [POS_X_POS_TEXT, y_off]
+        pos_node['title'] = f"Positive Prompt — Segment {seg_num}"
+        pos_node['widgets_values'] = [prompts[seg_idx]]
+        pos_node['inputs'] = [
+            {"name": "clip", "type": "CLIP", "link": None},
+            {"name": "text", "type": "STRING", "widget": {"name": "text"}, "link": None},
+        ]
+        pos_node['outputs'] = [
+            {"name": "CONDITIONING", "type": "CONDITIONING", "slot_index": 0, "links": []}
+        ]
+        wf['nodes'].append(pos_node)
+        seg['pos'] = pos_node['id']
+
+        # CLIPVisionEncode (segment's start_image → CLIP_VISION_OUTPUT)
+        cv_node = deepcopy(seg_tpl[ID_CLIPVISION_ENC_TPL])
+        cv_node['id'] = new_node_id()
+        cv_node['pos'] = [POS_X_CLIPVISION, y_off + 600]
+        cv_node['title'] = f"CLIP Vision Encode — Segment {seg_num}"
+        cv_node['inputs'] = [
+            {"name": "clip_vision", "type": "CLIP_VISION", "link": None},
+            {"name": "image", "type": "IMAGE", "link": None},
+            {"name": "crop", "type": "COMBO", "widget": {"name": "crop"}, "link": None},
+        ]
+        cv_node['outputs'] = [
+            {"name": "CLIP_VISION_OUTPUT", "type": "CLIP_VISION_OUTPUT",
+             "slot_index": 0, "links": []}
+        ]
+        cv_node['widgets_values'] = ["center"]
+        wf['nodes'].append(cv_node)
+        seg['clipvis'] = cv_node['id']
+
+        # WanImageToVideo
+        wan_node = deepcopy(seg_tpl[ID_WAN_I2V_TPL])
+        wan_node['id'] = new_node_id()
+        wan_node['pos'] = [POS_X_WAN_I2V, y_off + 600]
+        wan_node['title'] = f"WanImageToVideo — Segment {seg_num}"
+        wan_node['inputs'] = [
+            {"name": "positive", "type": "CONDITIONING", "link": None},
+            {"name": "negative", "type": "CONDITIONING", "link": None},
+            {"name": "vae", "type": "VAE", "link": None},
+            {"name": "clip_vision_output", "type": "CLIP_VISION_OUTPUT",
+             "shape": 7, "link": None},
+            {"name": "start_image", "type": "IMAGE", "shape": 7, "link": None},
+            {"name": "width", "type": "INT", "widget": {"name": "width"}, "link": None},
+            {"name": "height", "type": "INT", "widget": {"name": "height"}, "link": None},
+            {"name": "length", "type": "INT", "widget": {"name": "length"}, "link": None},
+            {"name": "batch_size", "type": "INT", "widget": {"name": "batch_size"}, "link": None},
+        ]
+        wan_node['outputs'] = [
+            {"name": "positive", "type": "CONDITIONING", "slot_index": 0, "links": []},
+            {"name": "negative", "type": "CONDITIONING", "slot_index": 1, "links": []},
+            {"name": "latent", "type": "LATENT", "slot_index": 2, "links": []},
+        ]
+        # widgets: width, height, length, batch_size — keep V2 defaults
+        wan_node['widgets_values'] = [768, 1536, 81, 1]
+        wf['nodes'].append(wan_node)
+        seg['wan'] = wan_node['id']
+
+        # KSampler HIGH (split-sigma, steps 0-10, add_noise enable, leftover enable)
+        ks_high = deepcopy(seg_tpl[ID_KSAMP_HIGH_TPL])
+        ks_high['id'] = new_node_id()
+        ks_high['pos'] = [POS_X_KSAMP_HIGH, y_off]
+        ks_high['title'] = f"KSampler HIGH — Segment {seg_num}"
+        ks_high['inputs'] = [
+            {"name": "model", "type": "MODEL", "link": None},
+            {"name": "positive", "type": "CONDITIONING", "link": None},
+            {"name": "negative", "type": "CONDITIONING", "link": None},
+            {"name": "latent_image", "type": "LATENT", "link": None},
+            {"name": "add_noise", "type": "COMBO", "widget": {"name": "add_noise"}, "link": None},
+            {"name": "noise_seed", "type": "INT", "widget": {"name": "noise_seed"}, "link": None},
+            {"name": "steps", "type": "INT", "widget": {"name": "steps"}, "link": None},
+            {"name": "cfg", "type": "FLOAT", "widget": {"name": "cfg"}, "link": None},
+            {"name": "sampler_name", "type": "COMBO", "widget": {"name": "sampler_name"}, "link": None},
+            {"name": "scheduler", "type": "COMBO", "widget": {"name": "scheduler"}, "link": None},
+            {"name": "start_at_step", "type": "INT", "widget": {"name": "start_at_step"}, "link": None},
+            {"name": "end_at_step", "type": "INT", "widget": {"name": "end_at_step"}, "link": None},
+            {"name": "return_with_leftover_noise", "type": "COMBO",
+             "widget": {"name": "return_with_leftover_noise"}, "link": None},
+        ]
+        ks_high['outputs'] = [
+            {"name": "LATENT", "type": "LATENT", "links": []}
+        ]
+        # Vary seed by segment for variety (segment_num * 1000000 + a constant)
+        seed = 1000000 + seg_num * 7919  # arbitrary spread
+        ks_high['widgets_values'] = ["enable", seed, "randomize", 4, 2,
+                                     "euler", "simple", 0, 10, "enable"]
+        wf['nodes'].append(ks_high)
+        seg['ks_high'] = ks_high['id']
+
+        # KSampler LOW
+        ks_low = deepcopy(seg_tpl[ID_KSAMP_LOW_TPL])
+        ks_low['id'] = new_node_id()
+        ks_low['pos'] = [POS_X_KSAMP_LOW, y_off]
+        ks_low['title'] = f"KSampler LOW — Segment {seg_num}"
+        ks_low['inputs'] = [
+            {"name": "model", "type": "MODEL", "link": None},
+            {"name": "positive", "type": "CONDITIONING", "link": None},
+            {"name": "negative", "type": "CONDITIONING", "link": None},
+            {"name": "latent_image", "type": "LATENT", "link": None},
+            {"name": "add_noise", "type": "COMBO", "widget": {"name": "add_noise"}, "link": None},
+            {"name": "noise_seed", "type": "INT", "widget": {"name": "noise_seed"}, "link": None},
+            {"name": "steps", "type": "INT", "widget": {"name": "steps"}, "link": None},
+            {"name": "cfg", "type": "FLOAT", "widget": {"name": "cfg"}, "link": None},
+            {"name": "sampler_name", "type": "COMBO", "widget": {"name": "sampler_name"}, "link": None},
+            {"name": "scheduler", "type": "COMBO", "widget": {"name": "scheduler"}, "link": None},
+            {"name": "start_at_step", "type": "INT", "widget": {"name": "start_at_step"}, "link": None},
+            {"name": "end_at_step", "type": "INT", "widget": {"name": "end_at_step"}, "link": None},
+            {"name": "return_with_leftover_noise", "type": "COMBO",
+             "widget": {"name": "return_with_leftover_noise"}, "link": None},
+        ]
+        ks_low['outputs'] = [
+            {"name": "LATENT", "type": "LATENT", "links": []}
+        ]
+        ks_low['widgets_values'] = ["disable", 0, "fixed", 4, 2,
+                                    "euler", "simple", 10, 10000, "disable"]
+        wf['nodes'].append(ks_low)
+        seg['ks_low'] = ks_low['id']
+
+        # VAEDecode
+        vae_dec = deepcopy(seg_tpl[ID_VAE_DECODE_TPL])
+        vae_dec['id'] = new_node_id()
+        vae_dec['pos'] = [POS_X_VAE_DECODE, y_off]
+        vae_dec['title'] = f"VAE Decode — Segment {seg_num}"
+        vae_dec['inputs'] = [
+            {"name": "samples", "type": "LATENT", "link": None},
+            {"name": "vae", "type": "VAE", "link": None},
+        ]
+        vae_dec['outputs'] = [
+            {"name": "IMAGE", "type": "IMAGE", "slot_index": 0, "links": []}
+        ]
+        wf['nodes'].append(vae_dec)
+        seg['vae_dec'] = vae_dec['id']
+
+        # SaveWEBM
+        save_webm = deepcopy(seg_tpl[ID_SAVE_WEBM_TPL])
+        save_webm['id'] = new_node_id()
+        save_webm['pos'] = [POS_X_SAVE_WEBM, y_off]
+        save_webm['size'] = [400, 200]  # smaller than V2's giant preview
+        save_webm['title'] = f"SaveWEBM — Segment {seg_num}"
+        save_webm['inputs'] = [
+            {"name": "images", "type": "IMAGE", "link": None},
+            {"name": "filename_prefix", "type": "STRING",
+             "widget": {"name": "filename_prefix"}, "link": None},
+            {"name": "codec", "type": "COMBO", "widget": {"name": "codec"}, "link": None},
+            {"name": "fps", "type": "FLOAT", "widget": {"name": "fps"}, "link": None},
+            {"name": "crf", "type": "FLOAT", "widget": {"name": "crf"}, "link": None},
+        ]
+        save_webm['outputs'] = []
+        save_webm['widgets_values'] = [
+            f"{title}/clip_{seg_num:02d}", "vp9", 16.0, 13.0
+        ]
+        wf['nodes'].append(save_webm)
+        seg['save_webm'] = save_webm['id']
+
+        # SaveAnimatedWEBP (smaller preview-style)
+        save_webp = deepcopy(seg_tpl[ID_SAVE_WEBP_TPL])
+        save_webp['id'] = new_node_id()
+        save_webp['pos'] = [POS_X_SAVE_WEBP, y_off + 600]
+        save_webp['size'] = [400, 200]
+        save_webp['title'] = f"SaveWEBP — Segment {seg_num}"
+        save_webp['inputs'] = [
+            {"name": "images", "type": "IMAGE", "link": None},
+            {"name": "filename_prefix", "type": "STRING",
+             "widget": {"name": "filename_prefix"}, "link": None},
+            {"name": "fps", "type": "FLOAT", "widget": {"name": "fps"}, "link": None},
+            {"name": "lossless", "type": "BOOLEAN", "widget": {"name": "lossless"}, "link": None},
+            {"name": "quality", "type": "INT", "widget": {"name": "quality"}, "link": None},
+            {"name": "method", "type": "COMBO", "widget": {"name": "method"}, "link": None},
+        ]
+        save_webp['outputs'] = []
+        save_webp['widgets_values'] = [
+            f"{title}/clip_{seg_num:02d}", 16.0, False, 80, "default"
+        ]
+        wf['nodes'].append(save_webp)
+        seg['save_webp'] = save_webp['id']
+
+        # ImageFromBatch (only for segments before last; extracts last frame)
+        if seg_idx < n_segments - 1:
+            getlast = {
+                "id": new_node_id(),
+                "type": "ImageFromBatch",
+                "pos": [POS_X_VAE_DECODE + 250, y_off + 250],
+                "size": [220, 100],
+                "flags": {},
+                "order": 0,
+                "mode": 0,
+                "title": f"Last Frame — Segment {seg_num}",
+                "inputs": [
+                    {"name": "image", "type": "IMAGE", "link": None},
+                    {"name": "batch_index", "type": "INT",
+                     "widget": {"name": "batch_index"}, "link": None},
+                    {"name": "length", "type": "INT",
+                     "widget": {"name": "length"}, "link": None},
+                ],
+                "outputs": [
+                    {"name": "IMAGE", "type": "IMAGE", "slot_index": 0, "links": []}
+                ],
+                "properties": {"Node name for S&R": "ImageFromBatch"},
+                # length-1 = 80 for the standard 81-frame Wan clip; if you change
+                # length on the WanImageToVideo nodes, also update this index.
+                "widgets_values": [80, 1],
+            }
+            wf['nodes'].append(getlast)
+            seg['getlast'] = getlast['id']
+        else:
+            seg['getlast'] = None
+
+        segment_nodes.append(seg)
+
+    # ─── Wire links ────────────────────────────────────────────────────────
+    def add_link(from_node_id, from_slot, to_node_id, to_slot, link_type):
+        lid = new_link_id()
+        wf['links'].append([lid, from_node_id, from_slot, to_node_id, to_slot, link_type])
+        # Update from-node outputs[].links
+        from_node = next(n for n in wf['nodes'] if n['id'] == from_node_id)
+        from_node['outputs'][from_slot]['links'].append(lid)
+        # Update to-node inputs[].link
+        to_node = next(n for n in wf['nodes'] if n['id'] == to_node_id)
+        to_node['inputs'][to_slot]['link'] = lid
+        return lid
+
+    # Helper to find slot index in a node by input name
+    def slot_in(node_id, name):
+        node = next(n for n in wf['nodes'] if n['id'] == node_id)
+        for i, inp in enumerate(node['inputs']):
+            if inp['name'] == name:
+                return i
+        raise RuntimeError(f"Input {name!r} not found on node {node_id}")
+
+    # Helper for output slot
+    def slot_out(node_id, name):
+        node = next(n for n in wf['nodes'] if n['id'] == node_id)
+        for i, out in enumerate(node['outputs']):
+            if out['name'] == name:
+                return i
+        raise RuntimeError(f"Output {name!r} not found on node {node_id}")
+
+    # 1. Wire the MODEL chain (LoRA stack) for HIGH branch
+    #    UNet HIGH (37) → LoRA Instagirl HIGH (63) → LoRA lightx2v HIGH (70)
+    #                  → ModelSamplingSD3 HIGH (54)
+    add_link(ID_UNET_HIGH, 0, ID_LORA_INSTAGIRL_HIGH, slot_in(ID_LORA_INSTAGIRL_HIGH, "model"), "MODEL")
+    add_link(ID_LORA_INSTAGIRL_HIGH, 0, ID_LORA_LIGHTX2V_HIGH, slot_in(ID_LORA_LIGHTX2V_HIGH, "model"), "MODEL")
+    add_link(ID_LORA_LIGHTX2V_HIGH, 0, ID_MODSAMP_HIGH, slot_in(ID_MODSAMP_HIGH, "model"), "MODEL")
+
+    # 2. LOW branch
+    #    UNet LOW (56) → LoRA Instagirl LOW (64) → LoRA lightx2v LOW (69) → ModelSamplingSD3 LOW (55)
+    add_link(ID_UNET_LOW, 0, ID_LORA_INSTAGIRL_LOW, slot_in(ID_LORA_INSTAGIRL_LOW, "model"), "MODEL")
+    add_link(ID_LORA_INSTAGIRL_LOW, 0, ID_LORA_LIGHTX2V_LOW, slot_in(ID_LORA_LIGHTX2V_LOW, "model"), "MODEL")
+    add_link(ID_LORA_LIGHTX2V_LOW, 0, ID_MODSAMP_LOW, slot_in(ID_MODSAMP_LOW, "model"), "MODEL")
+
+    # 3. CLIP → Negative + each segment's Positive
+    #    CLIPLoader (38) → Neg (7) + per-segment positive
+    add_link(ID_CLIP_LOADER, 0, ID_NEG_TEXT, slot_in(ID_NEG_TEXT, "clip"), "CLIP")
+    for seg in segment_nodes:
+        add_link(ID_CLIP_LOADER, 0, seg['pos'], slot_in(seg['pos'], "clip"), "CLIP")
+
+    # 4. CLIPVisionLoader → each segment's CLIPVisionEncode
+    for seg in segment_nodes:
+        add_link(ID_CLIPVISION_LOADER, 0, seg['clipvis'], slot_in(seg['clipvis'], "clip_vision"), "CLIP_VISION")
+
+    # 5. LoadImage / chained-last-frame → CLIPVisionEncode.image + WanImageToVideo.start_image
+    #    Segment 1: LoadImage (52) → both
+    #    Segment N>1: previous segment's getlast → both
+    for idx, seg in enumerate(segment_nodes):
+        if idx == 0:
+            src_node, src_slot = ID_LOAD_IMAGE, 0
+        else:
+            prev = segment_nodes[idx - 1]
+            src_node, src_slot = prev['getlast'], 0
+        add_link(src_node, src_slot, seg['clipvis'], slot_in(seg['clipvis'], "image"), "IMAGE")
+        add_link(src_node, src_slot, seg['wan'], slot_in(seg['wan'], "start_image"), "IMAGE")
+
+    # 6. Positive CLIP Encode → WanImageToVideo.positive (per segment)
+    #    CLIPVisionEncode → WanImageToVideo.clip_vision_output (per segment)
+    #    VAELoader → WanImageToVideo.vae (per segment)
+    #    Negative → each WanImageToVideo.negative
+    for seg in segment_nodes:
+        add_link(seg['pos'], 0, seg['wan'], slot_in(seg['wan'], "positive"), "CONDITIONING")
+        add_link(ID_NEG_TEXT, 0, seg['wan'], slot_in(seg['wan'], "negative"), "CONDITIONING")
+        add_link(ID_VAE_LOADER, 0, seg['wan'], slot_in(seg['wan'], "vae"), "VAE")
+        add_link(seg['clipvis'], 0, seg['wan'],
+                 slot_in(seg['wan'], "clip_vision_output"), "CLIP_VISION_OUTPUT")
+
+    # 7. WanImageToVideo → KSampler HIGH (positive/negative pass-through, latent)
+    #    KSampler HIGH → KSampler LOW (latent)
+    #    KSampler LOW → VAEDecode
+    #    VAEDecode → SaveWEBM + SaveWEBP (+ ImageFromBatch if not last segment)
+    #    ModelSamplingSD3 outputs → KSamplers' model inputs
+    #    VAELoader → VAEDecode
+    for seg in segment_nodes:
+        # WanI2V outputs: 0=positive, 1=negative, 2=latent
+        add_link(seg['wan'], slot_out(seg['wan'], "positive"),
+                 seg['ks_high'], slot_in(seg['ks_high'], "positive"), "CONDITIONING")
+        add_link(seg['wan'], slot_out(seg['wan'], "negative"),
+                 seg['ks_high'], slot_in(seg['ks_high'], "negative"), "CONDITIONING")
+        add_link(seg['wan'], slot_out(seg['wan'], "latent"),
+                 seg['ks_high'], slot_in(seg['ks_high'], "latent_image"), "LATENT")
+        add_link(seg['wan'], slot_out(seg['wan'], "positive"),
+                 seg['ks_low'], slot_in(seg['ks_low'], "positive"), "CONDITIONING")
+        add_link(seg['wan'], slot_out(seg['wan'], "negative"),
+                 seg['ks_low'], slot_in(seg['ks_low'], "negative"), "CONDITIONING")
+        # Model wiring: HIGH branch model → ks_high, LOW branch model → ks_low
+        add_link(ID_MODSAMP_HIGH, 0, seg['ks_high'], slot_in(seg['ks_high'], "model"), "MODEL")
+        add_link(ID_MODSAMP_LOW, 0, seg['ks_low'], slot_in(seg['ks_low'], "model"), "MODEL")
+        # KS HIGH → KS LOW latent
+        add_link(seg['ks_high'], 0, seg['ks_low'], slot_in(seg['ks_low'], "latent_image"), "LATENT")
+        # KS LOW → VAEDecode
+        add_link(seg['ks_low'], 0, seg['vae_dec'], slot_in(seg['vae_dec'], "samples"), "LATENT")
+        # VAE → VAEDecode
+        add_link(ID_VAE_LOADER, 0, seg['vae_dec'], slot_in(seg['vae_dec'], "vae"), "VAE")
+        # VAEDecode → SaveWEBM, SaveWEBP
+        add_link(seg['vae_dec'], 0, seg['save_webm'], slot_in(seg['save_webm'], "images"), "IMAGE")
+        add_link(seg['vae_dec'], 0, seg['save_webp'], slot_in(seg['save_webp'], "images"), "IMAGE")
+        # VAEDecode → ImageFromBatch (if not last)
+        if seg['getlast'] is not None:
+            add_link(seg['vae_dec'], 0, seg['getlast'], slot_in(seg['getlast'], "image"), "IMAGE")
+
+    # 8. (Removed) Timer Stop wiring — timer nodes are no longer included in the
+    # generated workflow. The last segment's VAEDecode connects directly to its
+    # save nodes via the standard per-segment wiring above. Timing is read from
+    # ComfyUI's console output ("Prompt executed in X.XX seconds").
+
+    # ─── Final accounting ─────────────────────────────────────────────────
+    wf['last_node_id'] = max(n['id'] for n in wf['nodes'])
+    wf['last_link_id'] = max(l[0] for l in wf['links']) if wf['links'] else 0
+
+    # Order field — let ComfyUI compute on load. Strip from all nodes:
+    for n in wf['nodes']:
+        if 'order' in n:
+            del n['order']
+
+    return wf
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--template", required=True,
+                        help="V2 single-segment workflow JSON path")
+    parser.add_argument("--output", required=True,
+                        help="Output JSON path")
+    parser.add_argument("--title", default="Untitled",
+                        help="Title (becomes the output subdirectory)")
+    parser.add_argument("--segments", type=int, default=12,
+                        help="Number of chained segments (default 12)")
+    parser.add_argument("--prompts", default=None,
+                        help="Optional text file with one prompt per line. "
+                             "Lines starting with # are skipped.")
+    args = parser.parse_args()
+
+    # Load template
+    with open(args.template, encoding='utf-8') as f:
+        template = json.load(f)
+
+    # Load prompts (or placeholders)
+    #
+    # Two accepted formats:
+    #
+    #   (a) Multi-line, header-delimited (preferred — survives chat copy-paste):
+    #
+    #         # Segment 1
+    #         line one of prompt
+    #         line two of prompt
+    #
+    #         # Segment 2
+    #         ...
+    #
+    #       Lines between '# Segment N' headers are accumulated and joined
+    #       with a single space. Other '#'-prefixed lines (file-level
+    #       comments) are ignored.
+    #
+    #   (b) Legacy one-prompt-per-line: if NO '# Segment' headers are found
+    #       anywhere in the file, every non-blank non-comment line is taken
+    #       as one prompt (the original behavior).
+    prompts = []
+    if args.prompts and os.path.exists(args.prompts):
+        with open(args.prompts, encoding='utf-8') as f:
+            raw_lines = f.readlines()
+
+        # Detect format by scanning for any '# Segment' header
+        seg_re = re.compile(r'^\s*#\s*Segment\s+\d+\b', re.IGNORECASE)
+        has_headers = any(seg_re.match(ln) for ln in raw_lines)
+
+        if has_headers:
+            # Header-delimited accumulator
+            current = []
+            for ln in raw_lines:
+                stripped = ln.strip()
+                if seg_re.match(ln):
+                    # New segment boundary — flush previous
+                    if current:
+                        prompts.append(" ".join(current).strip())
+                        current = []
+                    continue
+                if not stripped:
+                    continue
+                if stripped.startswith('#'):
+                    # Non-segment comment — skip
+                    continue
+                current.append(stripped)
+            if current:
+                prompts.append(" ".join(current).strip())
+        else:
+            # Legacy: one prompt per line
+            prompts = [ln.strip() for ln in raw_lines
+                       if ln.strip() and not ln.strip().startswith('#')]
+
+    # Pad / truncate to N segments
+    while len(prompts) < args.segments:
+        prompts.append(f"[Segment {len(prompts)+1} — replace with motion description]")
+    prompts = prompts[:args.segments]
+
+    wf = build(template, args.title, args.segments, prompts)
+
+    # Ensure output dir exists
+    out_dir = os.path.dirname(args.output)
+    if out_dir and not os.path.exists(out_dir):
+        os.makedirs(out_dir, exist_ok=True)
+
+    with open(args.output, 'w', encoding='utf-8') as f:
+        json.dump(wf, f, ensure_ascii=False)
+
+    print(f"Generated {args.output}")
+    print(f"  Nodes:    {len(wf['nodes'])}")
+    print(f"  Links:    {len(wf['links'])}")
+    print(f"  Segments: {args.segments}")
+    print(f"  Title:    {args.title}")
+    print(f"  Output:   <ComfyUI output dir>/{args.title}/clip_01..{args.segments:02d}.webm")
+
+
+if __name__ == "__main__":
+    main()

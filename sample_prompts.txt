@@ -1,0 +1,43 @@
+# Sample prompts file for generate_n_clip_workflow.py
+# - One prompt per line
+# - Lines starting with # are ignored
+# - Blank lines are ignored
+# - First N non-comment lines map to segments 1..N
+# - If you have fewer lines than --segments, the rest get placeholder text
+# - If you have more, extras are ignored
+
+# Segment 1
+woman walks slowly into bedroom, soft afternoon light through window, gentle motion
+
+# Segment 2
+woman approaches the bed, sits down at the edge, looks at the camera
+
+# Segment 3
+woman leans back on the bed, hair spreading on the pillow, hand drifts to her stomach
+
+# Segment 4
+woman slides her hand slowly down her body, fingers tracing her hip
+
+# Segment 5
+woman closes her eyes, subtle expression of pleasure, hand resting on her thigh
+
+# Segment 6
+woman turns her head to face the camera, soft smile, slow exhale
+
+# Segment 7
+woman runs a hand through her hair, body language relaxed and confident
+
+# Segment 8
+woman shifts onto her side, leans on one elbow, gazing at the camera
+
+# Segment 9
+woman stretches gently, body arching, hair falling across one shoulder
+
+# Segment 10
+woman returns onto her back, hand returns to her stomach, content expression
+
+# Segment 11
+woman opens her eyes slowly, looking up, soft natural lighting
+
+# Segment 12
+camera pulls back slowly, full scene shot, woman gives a small smile to the camera

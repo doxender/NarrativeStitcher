@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Generated outputs
+outputs/
+logs/
+
+# User-specific config (templates and scripts CAN be checked in, but
+# the user's actual workflow template should be theirs)
+workflow_template_api.json
+my_*.yaml
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo

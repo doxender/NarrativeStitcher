@@ -1,0 +1,65 @@
+# NarrativeStitcher sample script
+# Copy this file, rename it for your film, and edit the segments.
+# Run with:  python stitcher.py <this_file>.yaml
+
+title: "Sample 30-Second Narrative"
+
+# Path to the API-format ComfyUI workflow (see README for how to get it).
+# Relative to this script's directory.
+template: "workflow_template_api.json"
+
+# Path to the initial start frame. Will be uploaded to ComfyUI's input folder
+# on the first segment. Subsequent segments use the previous segment's last
+# frame automatically.
+start_image: "canonical_pose.png"
+
+# Output filename pattern. Tokens:
+#   {script_name}  — basename of this YAML file
+#   {timestamp}    — YYYYMMDD_HHMMSS at run start
+# Final video will be at outputs/<script_name>/<output_name>.mp4
+output_name: "{script_name}_{timestamp}"
+
+# Resolution + length override (if omitted, uses template defaults)
+width: 768
+height: 1536
+length: 81          # frames per segment; 81 @ 16fps = 5.06 sec
+                    # must be on the 4n+1 grid: 49, 65, 81, 97, 113, 121
+
+# Seed strategy:
+#   "incrementing"  — seed_base + segment_id (deterministic, reproducible)
+#   "random"        — fresh random seed per segment
+#   "fixed"         — same seed for every segment (very experimental; usually drift)
+seed_strategy: "incrementing"
+seed_base: 42
+
+# Optional: override default node IDs if your template differs.
+# Defaults match image_to_video_wan22_14B.json.
+# node_overrides:
+#   load_image:      "52"
+#   positive_prompt: "6"
+#   ksampler_high:   "57"
+#   ksampler_low:    "58"
+#   wan_i2v:         "50"
+#   save_webm:       "47"
+#   save_webp:       "28"
+
+# The segments themselves — one per ~5 seconds of output.
+# For a 30-second film: 6 segments. For 60 seconds: 12. Etc.
+segments:
+  - id: 1
+    prompt: "woman walks slowly into a sunlit bedroom, soft warm afternoon light, gentle motion"
+
+  - id: 2
+    prompt: "woman approaches the bed, sits down at the edge, looks at the camera, soft smile"
+
+  - id: 3
+    prompt: "woman leans back on the bed, hair falling on the pillow, hand moves to her stomach"
+
+  - id: 4
+    prompt: "woman runs her hand slowly down her body, fingers trace her hip, sensual motion"
+
+  - id: 5
+    prompt: "woman closes her eyes, slight expression of pleasure, hand on her thigh"
+
+  - id: 6
+    prompt: "camera pulls back, full scene shot, woman smiles at the camera, soft warm closing light"
